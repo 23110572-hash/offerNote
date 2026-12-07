@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: offernote-api
+    runtime: python
+    region: singapore
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips "*"
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: ENVIRONMENT
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_BUCKET
+        value: offernote
+      - key: OCR_PROVIDER
+        value: openparser
+      - key: OPENPARSER_OCR_MODEL
+        value: paddleocr-vl-1.8
+      - key: OPENROUTER_MODEL
+        value: anthropic/claude-haiku-5.5
+      - key: EXTERNAL_PROCESSING_MAX_LEVEL
+        value: internal
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_S3_ENDPOINT
+        sync: false
+      - key: SUPABASE_S3_REGION
+        sync: false
+      - key: SUPABASE_S3_ACCESS_KEY_ID
+        sync: false
+      - key: SUPABASE_S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: OPENPARSER_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
