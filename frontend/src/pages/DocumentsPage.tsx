@@ -3,7 +3,7 @@ import { Download, RotateCcw, ScanText } from "lucide-react";
 import { useState } from "react";
 import { useParams } from "react-router";
 import { Dropzone, uploadFiles } from "@/components/Dropzone";
-import { useDocuments, useProcessing } from "@/components/WorkspaceShell";
+import { STAGE_LABEL, useDocuments, useProcessing } from "@/components/WorkspaceShell";
 import { Button, Card, CardHeader, Empty, ErrorBox, PageTitle, Progress, Select, StatusBadge } from "@/components/ui";
 import {
   api,
@@ -233,7 +233,9 @@ export function DocumentsPage() {
                       {running && current && (
                         <div className="mt-2 w-36">
                           <Progress value={current.total ? (current.done / current.total) * 100 : 5} />
-                          <div className="mt-1 text-xs text-slate-500">{current.done} / {current.total} pages</div>
+                          <div className="mt-1 text-xs text-slate-500">
+                            {current.stage === "parse" ? `${current.done} / ${current.total} pages` : STAGE_LABEL[current.stage] ?? "Processing"}
+                          </div>
                         </div>
                       )}
                     </td>

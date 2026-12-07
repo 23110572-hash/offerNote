@@ -13,10 +13,14 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     # Creates any missing tables on startup; existing tables and data are left unchanged.
+    from sqlalchemy import text
+
     from database import models  # noqa: F401  (registers every table)
     from database.connection import Base, engine
 
     Base.metadata.create_all(engine)
+    with engine.begin() as conn:  # columns added after the tables were first created
+        conn.execute(text("ALTER TABLE processing_jobs ADD COLUMN IF NOT EXISTS state JSON"))
     yield
 
 

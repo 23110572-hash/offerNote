@@ -7,7 +7,7 @@ import pymupdf
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -32,6 +32,7 @@ from app.domain.classify import DEFAULT_OWNER, classify, default_confidentiality
 from app.processing.jobs import JobBusy, run_batch
 from app.processing.parser import page_count
 from app.routers.workspaces import detect_details, get_workspace_or_404
+from app.services import enrich
 from app.schemas import DocumentMeta, DocumentOut, DocumentUpdate, JobOut, PageDetail, PageSummary
 from app.security import can_access, get_current_user, require_roles
 from app.storage import StorageError, get_storage
@@ -178,23 +179,33 @@ def update_document(document_id: str, body: DocumentUpdate, request: Request, us
         after[k] = v.value if hasattr(v, "value") else (v.isoformat() if hasattr(v, "isoformat") else v)
     audit.record(db, action="document_reclassified", entity_type="document", entity_id=doc.id,
                  workspace_id=doc.workspace_id, actor=user, request=request, before=before, after=after, reason=body.reason)
-    ws = db.get(IpoWorkspace, doc.workspace_id)
-    if doc.status == DocumentStatus.parsed:
-        _after_parse(db, ws, user, request)
+    if doc.status == DocumentStatus.parsed and ({"doc_type", "confidentiality"} & after.keys()):
+        _start_enrich(db, doc)  # the type or level decides which readers apply; the browser picks the job up
+    elif doc.status == DocumentStatus.parsed and after:
+        _refresh(db, db.get(IpoWorkspace, doc.workspace_id), user, request)
     db.commit()
     return doc
 
 
-def _after_parse(db: Session, ws: IpoWorkspace, user: User, request: Request | None) -> None:
-    """Pipeline step after a document finishes parsing: detect issuer details, extract, analyse."""
+def _refresh(db: Session, ws: IpoWorkspace, user: User, request: Request | None) -> None:
+    """Metadata change only (dates, owner, version): rerun the fast deterministic extraction and the analysis."""
     from app.services.analysis import run_analysis
     from app.services.extract import run_deterministic
 
     detect_details(db, ws, user, request)
     summary = run_deterministic(db, ws, user)
     audit.record(db, action="extraction_run", entity_type="workspace", entity_id=ws.id, workspace_id=ws.id, actor=user,
-                 request=request, after={"method": "tables + text rules (automatic)", "facts_created": summary["facts_created"]})
-    run_analysis(db, ws, user, request, trigger="document parsed")
+                 request=request, after={"method": "tables + text rules", "facts_created": summary["facts_created"]})
+    run_analysis(db, ws, user, request, trigger="document details changed")
+
+
+def _start_enrich(db: Session, doc: Document) -> ProcessingJob:
+    """After parsing: OCR tables, extraction, AI reading and analysis, one step per run-batch call."""
+    db.execute(update(ProcessingJob).where(
+        ProcessingJob.document_id == doc.id, ProcessingJob.job_type == "enrich",
+        ProcessingJob.status.in_([JobStatus.pending, JobStatus.running]),
+    ).values(status=JobStatus.failed, last_error="Replaced by a newer run").execution_options(synchronize_session=False))
+    return enrich.create_job(db, doc)
 
 
 @router.get("/api/documents/{document_id}/file")
@@ -258,6 +269,10 @@ def start_processing(
         audit.record(db, action="processing_started", entity_type="document", entity_id=doc.id,
                      workspace_id=doc.workspace_id, actor=user, request=request)
         db.commit()
+    elif job.job_type == "parse" and job.status == JobStatus.completed and doc.status != DocumentStatus.parsed:
+        job = _start_enrich(db, doc)  # parsing finished but enrichment was never started
+        db.commit()
+        db.refresh(job)
     return job
 
 
@@ -278,12 +293,15 @@ def run_job_batch(job_id: str, user: User = Depends(uploader), db: Session = Dep
     doc = get_document_for(db, job.document_id, user)
     was_completed = job.status == JobStatus.completed
     try:
+        if job.job_type == "enrich":
+            return enrich.run_step(db, job, user)
         job = run_batch(db, job)
     except JobBusy as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc))
     db.refresh(doc)
     if not was_completed and job.status == JobStatus.completed and doc.status == DocumentStatus.parsed:
-        _after_parse(db, db.get(IpoWorkspace, doc.workspace_id), user, None)
+        # parsing done: hand the browser the enrichment job, so its run-batch loop simply continues
+        job = _start_enrich(db, doc)
         db.commit()
         db.refresh(job)
     return job

@@ -8,11 +8,12 @@ and a candidate identical to one a reviewer rejected is not recreated.
 from collections import defaultdict
 from decimal import Decimal
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.domain import extraction as ex
+from app.domain.sections import section_map
 from app.domain.fields import BY_KEY
 from app.llm import LlmFn
 from database.models import (
@@ -25,6 +26,8 @@ from database.models import (
     FactMethod,
     FactStatus,
     IpoWorkspace,
+    JobStatus,
+    ProcessingJob,
     User,
     new_id,
 )
@@ -75,8 +78,14 @@ def _dedupe(cands: list[ex.Candidate]) -> list[ex.Candidate]:
 
 
 def parsed_documents(db: Session, ws_id: str) -> list[Document]:
+    """Documents whose pages are all read: parsed, or still in OCR/AI enrichment after parsing finished."""
+    parse_done = select(ProcessingJob.id).where(
+        ProcessingJob.document_id == Document.id, ProcessingJob.job_type == "parse",
+        ProcessingJob.status == JobStatus.completed).exists()
     return list(db.scalars(select(Document).where(
-        Document.workspace_id == ws_id, Document.status == DocumentStatus.parsed).order_by(Document.ingested_at)))
+        Document.workspace_id == ws_id,
+        or_(Document.status == DocumentStatus.parsed, and_(Document.status == DocumentStatus.processing, parse_done)),
+    ).order_by(Document.ingested_at)))
 
 
 def run_deterministic(db: Session, ws: IpoWorkspace, user: User | None) -> dict:
@@ -94,8 +103,9 @@ def run_deterministic(db: Session, ws: IpoWorkspace, user: User | None) -> dict:
             continue  # previous notes / templates are format references only, not evidence
         pages = list(db.scalars(select(DocumentPage).where(DocumentPage.document_id == doc.id).order_by(DocumentPage.page_number)))
         cands: list[ex.Candidate] = []
+        sections = section_map(pages)
         for p in pages:
-            cands.extend(ex.extract_tables(doc, p))
+            cands.extend(ex.extract_tables(doc, p, sections.get(p.page_number)))
         cands.extend(ex.extract_text_rules(doc, pages))
         cands.extend(ex.extract_anchor(doc, pages))
         for c in _dedupe(cands):

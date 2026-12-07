@@ -137,6 +137,9 @@ export interface PageDetail extends PageSummary {
 export interface Job {
   id: string;
   document_id: string;
+  job_type: "parse" | "enrich";
+  /** "parse", or the enrichment step running now: ocr, extract, llm, gaps, analyse, done */
+  stage: string;
   status: "pending" | "running" | "completed" | "failed";
   next_page: number;
   total_pages: number;

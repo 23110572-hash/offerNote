@@ -95,11 +95,12 @@ FIELDS: list[FieldDef] = [
     F("finance_costs", "Finance costs", "financials", "inr_cr", True, "non_critical",
       (r"^finance costs?\b", r"^interest expenses?\b")),
     F("profit_before_tax", "Profit before tax", "financials", "inr_cr", True, "critical",
-      (r"^profit\s*/?\s*(\(loss\)\s*)?before (exceptional items and )?tax", r"^restated profit before tax")),
+      (r"^(restated )?profit\s*/?\s*(\(loss\)\s*)?before (exceptional items and )?tax",)),
     F("pat", "Profit after tax", "financials", "inr_cr", True, "critical",
       (r"^profit\s*/?\s*(\(loss\)\s*)?for the (year|period)\b", r"^profit after tax\b", r"^net profit\b",
        r"^restated profit\s*/?\s*(\(loss\)\s*)?for the (year|period)"),
-      (r"attributable to non", r"other comprehensive", r"margin", r"%")),
+      (r"attributable to non", r"other comprehensive", r"margin", r"%", r"before (exceptional items and )?tax", r"ratio",
+       r"as per audited")),
     F("total_assets", "Total assets", "financials", "inr_cr", True, "non_critical", (r"^total assets\b",)),
     F("total_liabilities", "Total liabilities", "financials", "inr_cr", True, "optional", (r"^total liabilities\b",),
       (r"equity and",)),
@@ -109,7 +110,7 @@ FIELDS: list[FieldDef] = [
     F("total_borrowings", "Total borrowings", "financials", "inr_cr", True, "critical",
       (r"^total borrowings\b", r"^borrowings$", r"^total debt\b"), (r"to equity", r"ratio")),
     F("cash_and_equivalents", "Cash & cash equivalents", "financials", "inr_cr", True, "non_critical",
-      (r"^cash and cash equivalents\b",), (r"net (increase|decrease)", r"beginning", r"end of")),
+      (r"^cash and cash equivalents\b", r"^cash and bank balances\b"), (r"net (increase|decrease)", r"beginning", r"end of", r"other bank")),
     F("current_assets", "Total current assets", "financials", "inr_cr", True, "optional", (r"^total current assets\b",)),
     F("current_liabilities", "Total current liabilities", "financials", "inr_cr", True, "optional",
       (r"^total current liabilities\b",)),
@@ -166,11 +167,20 @@ def applies(f: FieldDef, issue_type: str) -> bool:
     return f.applies_to in ("all", issue_type)
 
 
+_ENUM = re.compile(r"^\s*(?:\(?(?:[a-z]|\d{1,2}|[ivx]{1,5})\)|(?:\d{1,2}|[ivx]{1,5})\.)\s+", re.I)
+
+
 def normalise_label(label: str) -> str:
-    s = label.lower().replace("\n", " ")
+    s = label.lower().replace("\n", " ").replace("&", " and ")
+    s = re.sub(r"[‐‑–—]", "-", s)
+    s = re.sub(r"[*#†‡^]+", "", s)
+    for _ in range(3):  # leading numbering such as "1.", "(a)", "a)", "ii.", "(iv)"
+        stripped = _ENUM.sub("", s)
+        if stripped == s:
+            break
+        s = stripped
+    s = re.sub(r"\s+\(?[ivxl]{1,6}\)?$", "", s)  # trailing note reference such as "VI" or "(III)"
     s = re.sub(r"\(\s*[a-z0-9]{1,3}\s*\)\s*$", "", s)  # trailing footnote markers like (1) or (a)
-    s = re.sub(r"[*#†‡]+", "", s)
-    s = re.sub(r"^[\s\-–•·:\d.()ivx]+(?=[a-z])", "", s)  # leading numbering: "1.", "(a)", "ii)"
     s = re.sub(r"\s+", " ", s).strip(" :-–")
     return s
 

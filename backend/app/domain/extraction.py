@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from app.domain import fields as fd
+from app.domain import sections as sec
 from app.domain.numbers import (
     detect_currency_units,
     is_placeholder,
@@ -68,24 +69,97 @@ def detect_basis(page_text: str) -> str:
 # ---------------------------------------------------------------- 1. tables
 
 
+_BARE_YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+
+
 def _period_columns(rows: list[list[str]]) -> tuple[dict[int, str], int]:
+    """Map value columns to reporting periods.
+
+    - A header that is only a year ("2025") counts as that fiscal year when other columns
+      of the same table are fiscal years.
+    - When a period appears in more than one column (an issuer compared with a peer, or a
+      standalone block next to a consolidated block), only the first column is used.
+    """
     best: tuple[dict[int, str], int] = ({}, 0)
     width = max((len(r) for r in rows), default=0)
     for depth in (1, 2, 3):
         if depth >= len(rows):
             break
-        cols = {}
+        found: dict[int, str] = {}
+        bare: dict[int, str] = {}
         for c in range(1, width):
             header = " ".join((rows[r][c] if c < len(rows[r]) else "") or "" for r in range(depth))
             p = parse_period(header)
             if p:
-                cols[c] = p
+                found[c] = p
+            else:
+                years = _BARE_YEAR.findall(header)
+                if len(years) == 1:
+                    bare[c] = f"FY{years[0]}"
+        if any(p.startswith("FY") for p in found.values()):
+            for c, period in bare.items():
+                header = " ".join((rows[r][c] if c < len(rows[r]) else "") or "" for r in range(depth)).lower()
+                # Only a header that is just a year is a fiscal year ("2025", "Fiscal 2025");
+                # "period ended December 2025" is a part-year and must not become FY2025.
+                if not re.search(r"[a-z]{3,}", re.sub(r"\b(fiscal|fy|year|financial|ended|for|the|as at|as of)\b", "", header)):
+                    found[c] = period
+        cols, seen = {}, set()
+        for c in sorted(found):
+            if found[c] not in seen:
+                cols[c] = found[c]
+                seen.add(found[c])
         if len(cols) > len(best[0]):
             best = (cols, depth)
     return best
 
 
-def extract_tables(doc: Document, page: DocumentPage) -> list[Candidate]:
+def _row_label(row: list[str]) -> str:
+    """First cell with real words; a cell holding only an enumerator such as "c)" is skipped."""
+    for c in row:
+        t = (c or "").strip()
+        if t and re.search(r"[A-Za-z]{3,}", t):
+            return t
+    return ""
+
+
+# Component rows used when a statement prints the parts but no total.
+LONG_BORROW = re.compile(r"^(long[- ]term|non[- ]current) borrowings?\b")
+SHORT_BORROW = re.compile(r"^(short[- ]term|current) borrowings?\b")
+SHARE_CAPITAL = re.compile(r"^(equity )?share capital\b")
+RESERVES = re.compile(r"^(reserves and surplus|other equity)\b")
+
+
+def _derived(rows, depth, cols) -> list[tuple[str, str, dict[int, str]]]:
+    """(field, description, {col: raw}) for totals the table implies but does not print."""
+    labels = [(fd.normalise_label(_row_label(r)), r) for r in rows[depth:]]
+    has = {f.key for lbl, _ in labels if (f := fd.match_table_field(lbl))}
+    out = []
+    for field, parts, desc in (("total_borrowings", (LONG_BORROW, SHORT_BORROW), "long-term + short-term borrowings"),
+                               ("net_worth", (SHARE_CAPITAL, RESERVES), "share capital + reserves")):
+        if field in has:
+            continue
+        found = [next((r for lbl, r in labels if p.search(lbl)), None) for p in parts]
+        if all(r is not None for r in found):
+            out.append((field, desc, {c: " + ".join((r[c] if c < len(r) else "") or "-" for r in found) for c in cols}))
+    return out
+
+
+def _sum_raw(raw: str):
+    total, any_value = Decimal(0), False
+    for part in raw.split(" + "):
+        v = parse_number(part)
+        if v is not None:
+            total += v
+            any_value = True
+        elif not re.fullmatch(r"\s*[-–—‐‑−]?\s*", part):
+            return None  # an unreadable part: do not guess
+    return total if any_value else None
+
+
+def extract_tables(doc: Document, page: DocumentPage, section: str | None = None) -> list[Candidate]:
+    """section: the page's label from the section map (None when no map is available)."""
+    if section is None:
+        section = sec.statement_kind(page.text or "")
     out: list[Candidate] = []
     if not page.tables:
         return out
@@ -107,21 +181,37 @@ def extract_tables(doc: Document, page: DocumentPage) -> list[Candidate]:
         else:
             unit_label, mult, unit_from = None, None, "ambiguous" if (table_units or page_units) else "missing"
         header = " | ".join(" ".join(rows[r][c] for r in range(depth)) for c in cols)
+        # Figures from the restated statements are the primary evidence; the same figures
+        # quoted in summaries, ratio tables or the MD&A are supporting evidence.
+        base_conf = 0.94 if section in sec.PRIMARY else 0.88
+        is_balance_sheet = section == "balance_sheet"
 
+        items = []
         for row in rows[depth:]:
-            label = next((c for c in row if c and c.strip()), "")
+            label = _row_label(row)
+            norm = fd.normalise_label(label)
             f = fd.match_table_field(label)
-            if f is None:
-                continue
+            if f is None and norm == "total" and is_balance_sheet:
+                f = fd.BY_KEY["total_assets"]  # a balance sheet's grand total equals total assets
+            if f is not None and sec.field_allowed(f.key, section):
+                items.append((f, label, {c: (row[c] if c < len(row) else "") for c in cols}, None))
+        for key, desc, raws in _derived(rows, depth, cols):
+            if section == "balance_sheet":  # parts are summed only on the balance sheet itself
+                items.append((fd.BY_KEY[key], desc, raws, desc))
+
+        seen_fields: set[tuple[str, str]] = set()
+        for f, label, raws, derived in items:
             for c, period in cols.items():
-                raw = row[c] if c < len(row) else ""
-                value = parse_number(raw)
-                if value is None:
-                    continue
+                raw = raws.get(c) or ""
+                value = _sum_raw(raw) if derived else parse_number(raw)
+                if value is None or (f.key, period) in seen_fields:
+                    continue  # the first matching row in a table wins (later rows repeat sub-totals)
+                seen_fields.add((f.key, period))
                 cand = Candidate(
                     field_key=f.key, raw_value=raw.strip(), page=page.page_number, method=FactMethod.table,
                     excerpt=_clean(f"{label} | {period} | {raw}  [columns: {header}]")[:500],
-                    confidence=0.92, period=period, basis=basis, unit=f.unit,
+                    confidence=base_conf - (0.04 if derived else 0), period=period, basis=basis, unit=f.unit,
+                    note=f"Calculated as {derived}" if derived else None,
                 )
                 if f.unit == "inr_cr":
                     if mult is None:
@@ -159,6 +249,17 @@ TEXT_RULES: list[tuple[str, re.Pattern, str]] = [
         r"(AAA|AA\+|AA-|AA|A\+|A-|A|BBB\+|BBB-|BBB|BB\+|BB-|BB|B\+|B-|B|C|D)\s*[(/;,\s]*\s*"
         r"(Stable|Positive|Negative|Developing|Rating Watch[^)\n]{0,30})", re.I), "rating"),
 ]
+TEXT_RULES += [
+    ("shares_both", re.compile(r"outstanding prior to and after the (?:offer|issue)[^0-9]{0,120}?([\d,]{7,})\s*equity shares", re.I | re.S), "shares_both"),
+    ("pre_issue_shares", re.compile(r"equity shares outstanding prior to the (?:offer|issue)\s*:?\s*([\d,]{7,})\s*equity shares", re.I), "number"),
+    ("post_issue_shares", re.compile(r"equity shares outstanding after the (?:offer|issue)\s*:?\s*([\d,]{7,})\s*equity shares", re.I), "number"),
+]
+TEXT_RULES += [
+    ("market_maker", re.compile(r"([A-Z][A-Za-z&.,()\- ]{3,80}?(?:Limited|Ltd\.?|LLP))\s+(?:will|shall) act as the market maker", re.I), "text"),
+    ("market_maker", re.compile(r"the market maker (?:to the (?:offer|issue) )?(?:in this case )?is\s+([A-Z][A-Za-z&.,()\- ]{3,80}?(?:Limited|Ltd\.?|LLP))", re.I), "text"),
+]
+ILLUSTRATIVE = re.compile(r"for instance|for example|assume|illustrat|hypothetical|e\.g\.", re.I)
+
 TEXT_RULE_DOC_TYPES = {
     DocumentType.rhp, DocumentType.price_band_ad, DocumentType.exchange_issue_info,
     DocumentType.rating_rationale, DocumentType.anchor_allocation, DocumentType.market_snapshot,
@@ -174,10 +275,18 @@ def extract_text_rules(doc: Document, pages: list[DocumentPage]) -> list[Candida
         for key, pattern, kind in TEXT_RULES:
             if key in found or (key == "price_band" and "price_band_low" in found):
                 continue
-            m = pattern.search(text)
+            # Skip worked examples in the offer procedure ("assume a Price Band of ₹20 to ₹24").
+            m = next((x for x in pattern.finditer(text) if not ILLUSTRATIVE.search(text[max(0, x.start() - 250): x.start()])), None)
             if not m:
                 continue
             excerpt = _clean(text[max(0, m.start() - 80) : m.end() + 80])[:500]
+            if kind == "shares_both":  # "outstanding prior to and after the Offer ... 57,282,100 Equity Shares"
+                v = parse_number(m.group(1))
+                if v is not None:
+                    for k in ("pre_issue_shares", "post_issue_shares"):
+                        found.setdefault(k, Candidate(k, m.group(1), page.page_number, excerpt, FactMethod.text_rule, 0.86,
+                                                      unit="shares", value_num=v))
+                continue
             base = dict(page=page.page_number, excerpt=excerpt, method=FactMethod.text_rule, confidence=0.78)
             if kind == "band":
                 lo, hi = parse_number(m.group(1)), parse_number(m.group(2))
@@ -197,6 +306,9 @@ def extract_text_rules(doc: Document, pages: list[DocumentPage]) -> list[Candida
                     continue
                 found[key] = Candidate(key, f"{m.group(1)} {m.group(2)}", unit="inr_cr", value_num=cr,
                                        raw_unit=f"₹ {m.group(2).lower()}", **base)
+            elif kind == "text":
+                name = re.sub(r"^(?:and|the|our|of)\s+", "", _clean(m.group(1)), flags=re.I)
+                found[key] = Candidate(key, name, unit="text", value_text=name, **base)
             elif kind == "date":
                 if is_placeholder(m.group(1)):
                     continue
@@ -273,6 +385,8 @@ class LlmGroup:
     fields: tuple[str, ...]
     doc_types: tuple[DocumentType, ...] = (DocumentType.rhp,)
     max_pages: int = 8
+    cover_pages: int = 0  # the first N pages are always sent (cover pages hold the offer terms)
+    guidance: str = ""
 
 
 LLM_GROUPS = [
@@ -282,20 +396,29 @@ LLM_GROUPS = [
              ("face_value", "price_band_low", "price_band_high", "lot_size", "fresh_issue_amount", "ofs_shares",
               "total_issue_size", "bid_open_date", "bid_close_date", "anchor_bid_date", "listing_exchanges", "brlms",
               "registrar", "market_maker"),
-             (DocumentType.rhp, DocumentType.price_band_ad, DocumentType.exchange_issue_info)),
-    LlmGroup("capital_structure", "Capital structure", ("capital structure", "pre-offer", "post-offer",
-             "shareholding pattern", "promoter and promoter group", "qualified institutional buyers", "retail individual"),
+             (DocumentType.rhp, DocumentType.price_band_ad, DocumentType.exchange_issue_info), max_pages=9, cover_pages=4,
+             guidance="Values printed as [●] are not yet fixed: omit them. For a pure offer for sale, omit fresh_issue_amount. "
+                      "List every book running lead manager. Omit market_maker unless the document names one."),
+    LlmGroup("capital_structure", "Capital structure", ("capital structure", "pre-offer", "post-offer", "outstanding prior to",
+             "shareholding pattern", "promoter and promoter group", "qualified institutional buyers", "retail individual",
+             "net offer"),
              ("pre_issue_shares", "post_issue_shares", "promoter_holding_pre_pct", "promoter_holding_post_pct",
-              "qib_portion_pct", "nii_portion_pct", "retail_portion_pct")),
+              "qib_portion_pct", "nii_portion_pct", "retail_portion_pct"), max_pages=9, cover_pages=4,
+             guidance="Promoter holding means promoters AND promoter group together; if the document lists them "
+                      "separately, add them and quote both lines. When the offer is entirely an offer for sale, "
+                      "post-issue shares equal pre-issue shares. Portions are the percentages of the net offer."),
     LlmGroup("business", "Business profile", ("our business", "overview", "industry overview", "our promoters",
              "our strengths", "competitive strengths"),
              ("issuer_name", "industry", "business_description", "promoters", "strengths")),
     LlmGroup("risks_objects", "Risks & objects", ("risk factors", "internal risk", "objects of the offer",
-             "net proceeds", "utilisation"), ("key_risks", "objects_of_issue"), max_pages=10),
+             "net proceeds", "utilisation"), ("key_risks", "objects_of_issue"), max_pages=10,
+             guidance="Return key_risks as one list of the ten most material risks, each a short sentence taken from "
+                      "a risk factor heading."),
     LlmGroup("valuation", "Valuation & peers", ("basis for offer price", "comparison with listed industry peers",
              "peer", "p/e", "price/earnings"), ("peers", "peer_average_pe", "industry_pe")),
     LlmGroup("rating", "Credit rating", ("rating", "outlook", "rationale"), ("credit_rating",),
-             (DocumentType.rating_rationale, DocumentType.rhp), max_pages=4),
+             (DocumentType.rating_rationale, DocumentType.rhp), max_pages=4,
+             guidance="Return the agency, the long-term rating and the outlook, for example 'CRISIL BBB+/Stable'."),
     LlmGroup("market", "Subscription data", ("subscription", "times", "bid details", "category"),
              ("subscription_total_x", "subscription_qib_x", "subscription_nii_x", "subscription_retail_x"),
              (DocumentType.market_snapshot, DocumentType.exchange_issue_info), max_pages=4),
@@ -303,17 +426,30 @@ LLM_GROUPS = [
 GROUPS_BY_KEY = {g.key: g for g in LLM_GROUPS}
 MAX_PROMPT_CHARS = 60_000
 
+# Financial fields filled by the AI only where the table readers found nothing.
+GAP_FIELDS = tuple(f.key for f in fd.FIELDS if f.periodic and f.mandatory != "optional")
+GAP_GROUP = LlmGroup("financial_gaps", "Financial statements", ("restated", "statement of profit", "assets and liabilities",
+                     "cash flow", "summary of"), GAP_FIELDS, max_pages=8,
+                     guidance="Use the restated financial statements. Give one fact per field and fiscal year, with the "
+                              "fiscal year in 'period' (for example 'March 31, 2025'). Do not compute values that are not printed.")
+
 
 def select_pages(group: LlmGroup, pages: list[DocumentPage]) -> list[DocumentPage]:
+    by_number = sorted(pages, key=lambda p: p.page_number)
+    cover = [p for p in by_number[: group.cover_pages] if (p.text or "").strip()]
     scored = []
     for p in pages:
+        if p in cover:
+            continue
         t = (p.text or "").lower()
         score = sum(t.count(k) for k in group.keywords)
+        if group is GAP_GROUP and sec.statement_kind(p.text or ""):
+            score += 50  # the restated statements themselves come first
         if score:
             scored.append((score, -p.page_number, p))
     scored.sort(reverse=True)
-    chosen, size = [], 0
-    for _, _, p in scored[: group.max_pages]:
+    chosen, size = list(cover), sum(len(p.text or "") for p in cover)
+    for _, _, p in scored[: max(0, group.max_pages - len(cover))]:
         if size + len(p.text) > MAX_PROMPT_CHARS:
             break
         chosen.append(p)
@@ -332,13 +468,16 @@ def _field_spec(key: str) -> str:
     return f"- {key}: {f.label} ({unit_hint}){' [one value per fiscal period]' if f.periodic else ''}"
 
 
-def build_prompt(group: LlmGroup, pages: list[DocumentPage], doc: Document) -> tuple[str, str]:
+def build_prompt(group: LlmGroup, pages: list[DocumentPage], doc: Document, fields: tuple[str, ...] | None = None,
+                 extra: str = "") -> tuple[str, str]:
+    keys = fields or group.fields
     system = (
         "Extract the requested fields from the offer document pages. For every value return the page number "
         "it was found on and a short verbatim quote (max 200 characters) copied exactly from that page that "
         "contains the value. Copy numbers exactly as printed (keep commas and brackets). "
-        'Return {"facts": [{"field": str, "period": str|null, "value": str|number|array, '
-        '"unit_stated": str|null, "page": int, "quote": str}]}.\nFields:\n' + "\n".join(_field_spec(k) for k in group.fields)
+        + (group.guidance + " " if group.guidance else "") + extra +
+        '\nReturn {"facts": [{"field": str, "period": str|null, "value": str|number|array, '
+        '"unit_stated": str|null, "page": int, "quote": str}]}.\nFields:\n' + "\n".join(_field_spec(k) for k in keys)
     )
     body = "\n\n".join(f'<page number="{p.page_number}">\n{p.text}\n</page>' for p in pages)
     user = f"Document: {doc.file_name} ({doc.doc_type.value}). Pages follow.\n\n{body}"
@@ -349,10 +488,27 @@ def _norm_quote(s: str) -> str:
     return re.sub(r"[\s\u00a0]+", " ", (s or "")).strip().lower()
 
 
+def _merge_list_items(items: list[dict], fields) -> list[dict]:
+    """Models sometimes return one fact per list item; join those into a single list fact."""
+    out, lists = [], {}
+    for it in items:
+        key = it.get("field") if isinstance(it, dict) else None
+        if key in fields and fd.BY_KEY[key].unit == "json" and not isinstance(it.get("value"), list):
+            if it.get("value") in (None, ""):
+                continue
+            acc = lists.setdefault(key, {**it, "value": [], "quotes": []})
+            acc["value"].append(it["value"])
+            acc["quotes"].append(str(it.get("quote") or ""))
+        else:
+            out.append(it)
+    return out + list(lists.values())
+
+
 def verify_llm_facts(group: LlmGroup, response: dict, pages: list[DocumentPage]) -> list[Candidate]:
     by_page = {p.page_number: p for p in pages}
+    all_text = _norm_quote(" ".join(p.text or "" for p in pages))
     out = []
-    for item in (response.get("facts") or [])[:200]:
+    for item in _merge_list_items((response.get("facts") or [])[:200], group.fields):
         if not isinstance(item, dict):
             continue
         key = item.get("field")
@@ -362,9 +518,14 @@ def verify_llm_facts(group: LlmGroup, response: dict, pages: list[DocumentPage])
         page = by_page.get(item.get("page")) if isinstance(item.get("page"), int) else None
         quote = str(item.get("quote") or "")[:300]
         value = item.get("value")
-        if page is None or value in (None, "", []):
+        if page is None or value in (None, "", []) or is_placeholder(str(value)):
             continue
-        quote_ok = bool(quote) and _norm_quote(quote[:120]) in _norm_quote(page.text)
+        if item.get("quotes"):  # merged list: accept when most item quotes are found in the pages sent
+            found = sum(1 for q in item["quotes"] if q and _norm_quote(q[:80]) in all_text)
+            quote_ok = found >= max(1, len(item["quotes"]) // 2)
+            quote = item["quotes"][0]
+        else:
+            quote_ok = bool(quote) and _norm_quote(quote[:120]) in _norm_quote(page.text)
         period = parse_period(str(item.get("period") or "")) if f.periodic else ""
         if f.periodic and not period:
             continue
@@ -385,6 +546,10 @@ def verify_llm_facts(group: LlmGroup, response: dict, pages: list[DocumentPage])
                 unit_word = str(item.get("unit_stated") or "").lower()
                 word = next((w for w in ("million", "lakh", "crore", "billion") if w in unit_word), None)
                 if word is None:
+                    page_units = detect_currency_units(page.text)
+                    if len(page_units) == 1:  # unit printed once on the cited page
+                        word = page_units[0][0].split()[-1]
+                if word is None:
                     cand.confidence, cand.note = 0.4, "Currency unit not stated; value not normalised"
                 else:
                     cand.value_num, cand.raw_unit = to_crore(num, word), f"₹ {word}"
@@ -401,6 +566,18 @@ def verify_llm_facts(group: LlmGroup, response: dict, pages: list[DocumentPage])
             cand.value_json = value[:50]
             cand.raw_value = f"{len(cand.value_json)} items"
         else:
-            cand.value_text = str(value)[:2000]
+            cand.value_text = (", ".join(map(str, value)) if isinstance(value, list) else str(value))[:2000]
         out.append(cand)
     return out
+
+
+def missing_periodic(cands: list[Candidate], years: list[str]) -> tuple[str, ...]:
+    """Mandatory financial fields with no usable value for one of the given fiscal years."""
+    have = {(c.field_key, c.period) for c in cands if c.value_num is not None}
+    return tuple(k for k in GAP_FIELDS if any((k, y) not in have for y in years))
+
+
+def fiscal_years_in(cands: list[Candidate], n: int = 3) -> list[str]:
+    years = sorted({c.period for c in cands if re.fullmatch(r"FY\d{4}", c.period or "")
+                    and c.field_key in ("revenue_from_operations", "pat")})
+    return years[-n:]

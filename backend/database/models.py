@@ -236,10 +236,20 @@ class ProcessingJob(Base):
     total_pages: Mapped[int] = mapped_column(Integer, default=0)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # step list and cursor for enrichment jobs
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+    @property
+    def stage(self) -> str:
+        """What the job is doing now: "parse", or the current enrichment step (ocr, extract, llm, gaps, analyse)."""
+        if self.job_type != "enrich":
+            return "parse"
+        steps = (self.state or {}).get("steps") or []
+        i = (self.next_page or 1) - 1
+        return steps[i]["kind"] if i < len(steps) else "done"
 
 
 # ---------------------------------------------------------------- extracted facts

@@ -14,6 +14,7 @@ from pathlib import Path
 import pymupdf
 
 from app.config import get_settings
+from app.processing.layout import figure_rows, rebuild_table, table_is_merged
 from database.models import TextSource
 from app.processing.ocr import OcrResult, OcrUnavailable, ocr_image
 
@@ -151,7 +152,13 @@ def parse_pdf_pages(path: Path, first: int, last: int, ocr: OcrFn | None, errors
             res = PageResult(number, TextSource.digital, width=page.rect.width, height=page.rect.height)
             if len(text) >= settings.digital_text_min_chars:
                 res.text = text
-                res.tables = _extract_tables(page)
+                tables = [t for t in _extract_tables(page) if not table_is_merged(t)]
+                if not any(figure_rows(t) >= 3 for t in tables):
+                    # Statements laid out as aligned text: rebuild rows and columns from word positions.
+                    rebuilt = rebuild_table(page)
+                    if rebuilt:
+                        tables.append(rebuilt)
+                res.tables = tables
             elif page.get_images(full=False) or text:
                 pix = page.get_pixmap(dpi=settings.ocr_dpi)
                 res.text_source, ocr_text, res.ocr_confidence = _run_ocr(pix.tobytes("png"), ocr, errors)

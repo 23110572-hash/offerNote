@@ -278,6 +278,7 @@ CREATE TABLE processing_jobs (
 	total_pages INTEGER NOT NULL, 
 	attempts INTEGER NOT NULL, 
 	last_error TEXT, 
+	state JSON, 
 	locked_until TIMESTAMP WITH TIME ZONE, 
 	created_at TIMESTAMP WITH TIME ZONE NOT NULL, 
 	updated_at TIMESTAMP WITH TIME ZONE NOT NULL, 

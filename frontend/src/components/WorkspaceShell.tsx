@@ -8,13 +8,23 @@ import { hasRole, useMe } from "@/lib/auth";
 import { sleep } from "@/lib/utils";
 
 interface ProcessingState {
-  current: { documentId: string; fileName: string; done: number; total: number } | null;
+  current: { documentId: string; fileName: string; stage: string; done: number; total: number } | null;
   error: string | null;
   retry: (doc: DocumentRecord) => Promise<void>;
 }
 
 const ProcessingContext = createContext<ProcessingState>({ current: null, error: null, retry: async () => {} });
 export const useProcessing = () => useContext(ProcessingContext);
+
+export const STAGE_LABEL: Record<string, string> = {
+  parse: "Reading pages",
+  ocr: "OCR reading tables",
+  extract: "Extracting values",
+  llm: "AI reading sections",
+  gaps: "AI checking missing values",
+  analyse: "Running checks",
+  done: "Finishing",
+};
 
 export const wsKey = (id: string, ...rest: unknown[]) => ["ws", id, ...rest];
 
@@ -63,9 +73,15 @@ function WorkspaceShell({ workspaceId }: { workspaceId: string }) {
     busy.current = true;
     (async () => {
       try {
+        // Parsing reads the pages; the server then returns an enrichment job (OCR tables, extraction,
+        // AI reading, analysis) and this same loop runs its steps.
         let job = await post<Job>(`/api/documents/${next.id}/process`);
         while (job.status === "pending" || job.status === "running") {
-          setCurrent({ documentId: next.id, fileName: next.file_name, done: Math.max(0, job.next_page - 1), total: job.total_pages });
+          setCurrent({
+            documentId: next.id, fileName: next.file_name, stage: job.stage,
+            done: Math.max(0, job.next_page - 1), total: job.total_pages,
+          });
+          const before = `${job.id}:${job.next_page}`;
           try {
             job = await post<Job>(`/api/jobs/${job.id}/run-batch`);
           } catch (e) {
@@ -74,10 +90,13 @@ function WorkspaceShell({ workspaceId }: { workspaceId: string }) {
               job = await api<Job>(`/api/jobs/${job.id}`);
             } else throw e;
           }
+          if (job.job_type === "enrich" && `${job.id}:${job.next_page}` !== before) refreshAll(); // show values as they arrive
         }
         if (job.status === "failed") {
           skip.current.add(next.id);
           setError(`${next.file_name}: ${job.last_error ?? "processing failed"}`);
+        } else if (job.job_type === "enrich" && job.last_error) {
+          setError(`${next.file_name}: one step was skipped and its values are left for review (${job.last_error})`);
         }
       } catch (e) {
         skip.current.add(next.id);
@@ -119,11 +138,11 @@ function WorkspaceShell({ workspaceId }: { workspaceId: string }) {
         <div className="fade-in mb-6 rounded-2xl border border-au-purple/20 bg-au-purple-light/60 p-4">
           <div className="flex items-center justify-between gap-4 text-sm">
             <span className="flex items-center gap-2 font-medium text-au-purple-dark">
-              <Loader2 className="size-4 animate-spin" /> Reading {current.fileName}
+              <Loader2 className="size-4 animate-spin" /> {STAGE_LABEL[current.stage] ?? "Processing"} · {current.fileName}
               {queued > 1 && <span className="text-slate-500">· {queued - 1} more queued</span>}
             </span>
             <span className="tabular-nums text-slate-600">
-              {current.done} / {current.total} pages
+              {current.stage === "parse" ? `${current.done} / ${current.total} pages` : `step ${Math.min(current.done + 1, current.total)} of ${current.total}`}
             </span>
           </div>
           <div className="mt-2">

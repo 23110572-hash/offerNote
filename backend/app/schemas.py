@@ -151,6 +151,7 @@ class JobOut(ORM):
     id: str
     document_id: str
     job_type: str
+    stage: str
     status: JobStatus
     next_page: int
     total_pages: int

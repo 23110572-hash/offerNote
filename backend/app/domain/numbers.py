@@ -140,7 +140,8 @@ def parse_period(text: str) -> str | None:
     m = re.search(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b", t)  # 31.03.2026
     if m:
         return _period_end(int(m.group(2)), int(m.group(3)), None)
-    m = re.search(r"\b" + _MONTH_RE + r"[\s'-]*(\d{2})\b", t)  # Mar-26
+    # "Mar-26" or "Mar'26" only. "March 31" is a day of the month, not the year 2031.
+    m = re.search(r"\b" + _MONTH_RE + r"\s*['’\-]\s*(\d{2})\b(?![,\s]*\d{4})", t)
     if m:
         return _period_end(MONTHS[m.group(1)[:3]], _year(m.group(2)), None)
     return None
