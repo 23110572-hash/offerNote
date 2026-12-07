@@ -1,4 +1,4 @@
-"""Authentication, sessions, CSRF protection and role checks.
+﻿"""Authentication, sessions, CSRF protection and role checks.
 
 Design:
 - Passwords are hashed with Argon2id (pwdlib).
@@ -118,11 +118,11 @@ def create_session(db: Session, user: User, request: Request, response: Response
     max_age = settings.session_hours * 3600
     response.set_cookie(
         settings.session_cookie_name, token, max_age=max_age, httponly=True,
-        secure=settings.cookie_secure, samesite="lax", path="/",
+        secure=True, samesite="lax", path="/",
     )
     response.set_cookie(
         settings.csrf_cookie_name, csrf, max_age=max_age, httponly=False,
-        secure=settings.cookie_secure, samesite="lax", path="/",
+        secure=True, samesite="lax", path="/",
     )
 
 

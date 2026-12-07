@@ -1,7 +1,6 @@
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from database.models import User
@@ -25,18 +24,11 @@ app = FastAPI(
     lifespan=lifespan,
     title="offerNote API",
     version="0.1.0",
-    # Interactive API docs only in development.
-    docs_url="/api/docs" if settings.environment == "development" else None,
+    # The web app reaches the API through its own domain, so no cross-origin access is allowed
+    # and the interactive API docs are not published.
+    docs_url=None,
     redoc_url=None,
-    openapi_url="/api/openapi.json" if settings.environment == "development" else None,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "X-CSRF-Token"],
+    openapi_url=None,
 )
 
 
@@ -48,8 +40,7 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     if request.url.path.startswith("/api/") and "Cache-Control" not in response.headers:
         response.headers["Cache-Control"] = "no-store"
-    if settings.cookie_secure:
-        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
