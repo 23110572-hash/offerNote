@@ -1,4 +1,4 @@
-﻿"""Authentication, sessions, CSRF protection and role checks.
+"""Authentication, sessions, CSRF protection and role checks.
 
 Design:
 - Passwords are hashed with Argon2id (pwdlib).

@@ -24,11 +24,9 @@ app = FastAPI(
     lifespan=lifespan,
     title="offerNote API",
     version="0.1.0",
-    # The web app reaches the API through its own domain, so no cross-origin access is allowed
-    # and the interactive API docs are not published.
-    docs_url=None,
+    docs_url="/docs",
     redoc_url=None,
-    openapi_url=None,
+    openapi_url="/openapi.json",
 )
 
 
