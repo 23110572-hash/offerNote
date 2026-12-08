@@ -72,7 +72,7 @@ function Sidebar() {
     <aside className="brand-panel flex h-full w-64 shrink-0 flex-col overflow-hidden text-white">
       <div className="shrink-0 px-5 pt-4 pb-2">
         <NavLink to="/" className="block">
-          <img src="/offernote-logo.png" alt="offerNote - From Prospectus to Investment Note" className="h-auto w-full" />
+          <img src="/offernote-logo-white.png" alt="offerNote - From Prospectus to Investment Note" className="h-auto w-full py-2" />
         </NavLink>
       </div>
 

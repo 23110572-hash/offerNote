@@ -41,7 +41,9 @@ export function LoginPage() {
         </div>
         <div className="hero">
           <div className="eyebrow">IPO appraisal workspace</div>
-          <h1>offer<span>Note</span></h1>
+          <h1>
+            <img src="/offernote-logo-white.png" alt="offerNote" style={{ width: "min(440px, 100%)", height: "auto", display: "block" }} />
+          </h1>
           <h2>From prospectus to investment note.</h2>
           <p>Page-cited extraction, deterministic calculations, policy checks and human-approved IC notes.</p>
           <div className="features">
